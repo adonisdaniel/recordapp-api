@@ -1,0 +1,11 @@
+.git
+.github
+data
+bin
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+README.md
+Dockerfile

@@ -1,0 +1,17 @@
+# Binarios y datos locales
+/api
+/botsetup
+/bin/
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Entorno
+.env
+.env.local
+
+# Editores / SO
+.idea/
+.vscode/
+.DS_Store
