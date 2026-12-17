@@ -16,20 +16,27 @@ import (
 	"github.com/recordapp/recordapp-api/internal/bot"
 	"github.com/recordapp/recordapp-api/internal/config"
 	"github.com/recordapp/recordapp-api/internal/domain"
+	"github.com/recordapp/recordapp-api/internal/qstash"
 	"github.com/recordapp/recordapp-api/internal/service"
 	"github.com/recordapp/recordapp-api/internal/store"
 )
+
+// TickFunc processes a batch of due notification jobs. It is called by the
+// QStash-signed /internal/tick endpoint to drain work after waking the service.
+type TickFunc func(ctx context.Context) (processed int, err error)
 
 type API struct {
 	Cfg         config.Config
 	Service     *service.Service
 	Store       *store.Store
 	Bot         *bot.Handler
+	Tick        TickFunc
+	QStash      *qstash.Verifier
 	Logger      *slog.Logger
 	authLimiter *rateLimiter
 }
 
-func New(cfg config.Config, svc *service.Service, st *store.Store, botHandler *bot.Handler, logger *slog.Logger) http.Handler {
+func New(cfg config.Config, svc *service.Service, st *store.Store, botHandler *bot.Handler, tick TickFunc, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -38,6 +45,8 @@ func New(cfg config.Config, svc *service.Service, st *store.Store, botHandler *b
 		Service:     svc,
 		Store:       st,
 		Bot:         botHandler,
+		Tick:        tick,
+		QStash:      qstash.NewVerifier(cfg.QStashCurrentSignKey, cfg.QStashNextSignKey),
 		Logger:      logger,
 		authLimiter: newRateLimiter(60, time.Minute),
 	}
@@ -88,6 +97,7 @@ func New(cfg config.Config, svc *service.Service, st *store.Store, botHandler *b
 	})
 
 	r.Post("/webhooks/telegram", a.telegramWebhook)
+	r.Post("/internal/tick", a.qstashTick)
 	return r
 }
 

@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -14,6 +16,7 @@ import (
 	"github.com/recordapp/recordapp-api/internal/bot"
 	"github.com/recordapp/recordapp-api/internal/config"
 	"github.com/recordapp/recordapp-api/internal/database"
+	"github.com/recordapp/recordapp-api/internal/dotenv"
 	"github.com/recordapp/recordapp-api/internal/httpapi"
 	"github.com/recordapp/recordapp-api/internal/notify"
 	"github.com/recordapp/recordapp-api/internal/scheduler"
@@ -23,6 +26,10 @@ import (
 )
 
 func main() {
+	// En local carga .env si existe; las variables ya exportadas tienen prioridad.
+	if err := dotenv.Load(".env"); err != nil {
+		fmt.Fprintf(os.Stderr, "aviso: no se pudo cargar .env: %v\n", err)
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("configuración inválida", "error", err)
@@ -52,6 +59,7 @@ func main() {
 	var (
 		botHandler *bot.Handler
 		sched      *scheduler.Scheduler
+		tick       httpapi.TickFunc
 	)
 	if cfg.TelegramBotToken != "" {
 		tgClient := telegram.NewClient(cfg.TelegramBotToken, cfg.TelegramAPIBaseURL)
@@ -59,9 +67,15 @@ func main() {
 		channel := notify.NewTelegramChannel(tgClient, cfg.WebAppURL)
 		sched = scheduler.New(st, channel, cfg.SchedulerInterval, cfg.SchedulerBatch, cfg.JobLease, cfg.WebAppURL, logger)
 		sched.Now = time.Now
+		tick = func(ctx context.Context) (int, error) {
+			return sched.RunOnce(ctx)
+		}
+	}
+	if cfg.QStashEnabled() {
+		logger.Info("tick externo de QStash habilitado", "url", strings.TrimRight(cfg.PublicAPIURL, "/")+"/internal/tick")
 	}
 
-	handler := httpapi.New(cfg, svc, st, botHandler, logger)
+	handler := httpapi.New(cfg, svc, st, botHandler, tick, logger)
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           handler,

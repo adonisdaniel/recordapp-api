@@ -11,10 +11,14 @@ import (
 	"time"
 
 	"github.com/recordapp/recordapp-api/internal/config"
+	"github.com/recordapp/recordapp-api/internal/dotenv"
 	"github.com/recordapp/recordapp-api/internal/telegram"
 )
 
 func main() {
+	if err := dotenv.Load(".env"); err != nil {
+		fmt.Fprintln(os.Stderr, "aviso: no se pudo cargar .env:", err)
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("configuración inválida: %v", err)

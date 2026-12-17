@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +20,9 @@ type Config struct {
 	TelegramAPIBaseURL     string
 	WebhookPublicURL       string
 	WebAppURL              string
+	PublicAPIURL           string
+	QStashCurrentSignKey   string
+	QStashNextSignKey      string
 	CORSOrigins            []string
 	SessionTTL             time.Duration
 	LinkTokenTTL           time.Duration
@@ -44,6 +48,9 @@ func Load() (Config, error) {
 		TelegramAPIBaseURL:     getEnv("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
 		WebhookPublicURL:       os.Getenv("TELEGRAM_WEBHOOK_URL"),
 		WebAppURL:              strings.TrimRight(os.Getenv("WEBAPP_URL"), "/"),
+		PublicAPIURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_URL")), "/"),
+		QStashCurrentSignKey:   strings.TrimSpace(os.Getenv("QSTASH_CURRENT_SIGNING_KEY")),
+		QStashNextSignKey:      strings.TrimSpace(os.Getenv("QSTASH_NEXT_SIGNING_KEY")),
 		SessionTTL:             durationEnv("SESSION_TTL_HOURS", 720, time.Hour),
 		LinkTokenTTL:           10 * time.Minute,
 		DevAuth:                boolEnv("DEV_AUTH", false),
@@ -68,31 +75,63 @@ func Load() (Config, error) {
 	}
 	c.SchedulerEnabled = enabled
 
-	if c.SchedulerInterval < time.Second {
-		return Config{}, fmt.Errorf("SCHEDULER_INTERVAL_SECONDS debe ser al menos 1")
-	}
-	if c.SchedulerBatch < 1 || c.SchedulerBatch > 200 {
-		return Config{}, fmt.Errorf("SCHEDULER_BATCH debe estar entre 1 y 200")
-	}
-	if c.SessionTTL < time.Hour {
-		return Config{}, fmt.Errorf("SESSION_TTL_HOURS debe ser al menos 1")
-	}
-	if strings.HasPrefix(c.DatabaseURL, "libsql://") && c.TursoAuthToken == "" {
-		return Config{}, fmt.Errorf("TURSO_AUTH_TOKEN es obligatorio cuando TURSO_DATABASE_URL usa libsql://")
-	}
-	if c.Env == "production" && c.DevAuth {
-		return Config{}, fmt.Errorf("DEV_AUTH no puede estar activo en producción")
-	}
-	if c.SchedulerEnabled && c.TelegramBotToken == "" {
-		return Config{}, fmt.Errorf("SCHEDULER_ENABLED requiere TELEGRAM_BOT_TOKEN")
-	}
-	if c.TelegramWebhookSecret == "" && c.TelegramBotToken != "" {
-		return Config{}, fmt.Errorf("TELEGRAM_WEBHOOK_SECRET es obligatorio cuando el bot está configurado")
+	if err := c.validate(); err != nil {
+		return Config{}, err
 	}
 	return c, nil
 }
 
+func (c Config) validate() error {
+	if c.SchedulerInterval < time.Second {
+		return fmt.Errorf("SCHEDULER_INTERVAL_SECONDS debe ser al menos 1")
+	}
+	if c.SchedulerBatch < 1 || c.SchedulerBatch > 200 {
+		return fmt.Errorf("SCHEDULER_BATCH debe estar entre 1 y 200")
+	}
+	if c.SessionTTL < time.Hour {
+		return fmt.Errorf("SESSION_TTL_HOURS debe ser al menos 1")
+	}
+	if strings.HasPrefix(c.DatabaseURL, "libsql://") && c.TursoAuthToken == "" {
+		return fmt.Errorf("TURSO_AUTH_TOKEN es obligatorio cuando TURSO_DATABASE_URL usa libsql://")
+	}
+	if c.Env == "production" && c.DevAuth {
+		return fmt.Errorf("DEV_AUTH no puede estar activo en producción")
+	}
+	if c.SchedulerEnabled && c.TelegramBotToken == "" {
+		return fmt.Errorf("SCHEDULER_ENABLED requiere TELEGRAM_BOT_TOKEN")
+	}
+	if c.TelegramWebhookSecret == "" && c.TelegramBotToken != "" {
+		return fmt.Errorf("TELEGRAM_WEBHOOK_SECRET es obligatorio cuando el bot está configurado")
+	}
+
+	if c.QStashNextSignKey != "" && c.QStashCurrentSignKey == "" {
+		return fmt.Errorf("QSTASH_CURRENT_SIGNING_KEY es obligatoria cuando se configura QSTASH_NEXT_SIGNING_KEY")
+	}
+	if c.QStashCurrentSignKey != "" {
+		if c.TelegramBotToken == "" {
+			return fmt.Errorf("el tick de QStash requiere TELEGRAM_BOT_TOKEN")
+		}
+		if c.PublicAPIURL == "" {
+			return fmt.Errorf("PUBLIC_API_URL es obligatoria cuando QStash está configurado")
+		}
+		parsed, err := url.Parse(c.PublicAPIURL)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("PUBLIC_API_URL debe ser una URL absoluta, por ejemplo https://recordapp-api.onrender.com")
+		}
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("PUBLIC_API_URL no debe incluir query string ni fragmento")
+		}
+		if c.Env == "production" && parsed.Scheme != "https" {
+			return fmt.Errorf("PUBLIC_API_URL debe usar https:// en producción")
+		}
+	}
+	return nil
+}
+
 func (c Config) IsProduction() bool { return c.Env == "production" }
+
+// QStashEnabled reports whether the signed external tick endpoint is enabled.
+func (c Config) QStashEnabled() bool { return strings.TrimSpace(c.QStashCurrentSignKey) != "" }
 
 func getEnv(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {

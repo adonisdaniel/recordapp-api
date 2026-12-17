@@ -77,6 +77,11 @@ type apiTest struct {
 
 func newAPITest(t *testing.T) *apiTest {
 	t.Helper()
+	return newAPITestWith(t, nil, nil)
+}
+
+func newAPITestWith(t *testing.T, mutate func(*config.Config), tick httpapi.TickFunc) *apiTest {
+	t.Helper()
 	fakeTG := &fakeTelegram{}
 	tgServer := httptest.NewServer(http.HandlerFunc(fakeTG.handler))
 	t.Cleanup(tgServer.Close)
@@ -107,12 +112,15 @@ func newAPITest(t *testing.T) *apiTest {
 		QuietDefaultEnd:        "07:00",
 		MaxTelegramMessageRune: 4096,
 	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	st := store.New(db)
 	svc := service.New(st, time.Now, cfg.SessionTTL, cfg.LinkTokenTTL)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tgClient := telegram.NewClient(cfg.TelegramBotToken, cfg.TelegramAPIBaseURL)
 	botHandler := bot.NewHandler(svc, tgClient, cfg.WebAppURL, logger)
-	handler := httpapi.New(cfg, svc, st, botHandler, logger)
+	handler := httpapi.New(cfg, svc, st, botHandler, tick, logger)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	return &apiTest{t: t, server: server, tg: fakeTG, cfg: cfg}

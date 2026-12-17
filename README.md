@@ -12,6 +12,7 @@ El frontend (web + Telegram Mini App) vive en un repositorio separado: `recordap
 - Marcar como hecho funciona desde Telegram (botón **✅ Hecho**) o desde la app; en ambos casos se cancelan los avisos pendientes de esa actividad.
 - Al editar fecha, duración, horarios, zona horaria o reavisos se conservan las actividades ya hechas y se recalculan las pendientes.
 - El scheduler es un bucle dentro del mismo binario que la API. Reclama trabajos en la base de datos con un lease, por lo que no se duplican envíos entre ejecuciones normales. La entrega es *al menos una vez*: un fallo justo después de enviar y antes de registrar el resultado podría repetir un mensaje.
+- En hosts que duermen instancias (Render Free), un schedule de **QStash** llama cada 5 minutos a `POST /internal/tick` con firma HMAC. El tick mantiene la instancia despierta y ejecuta el scheduler al despertar; el bucle interno sigue procesando cada 20 segundos mientras está activa. Ver [Render Free + QStash](#render-free--qstash-latido-externo).
 - Los trabajos con error `429` se reprograman respetando `retry_after`; los errores temporales usan espera exponencial; un `403` o un chat inexistente marca la conexión de Telegram como `needs_attention` y la app pide reconectar.
 
 ## Stack
@@ -31,9 +32,11 @@ cmd/botsetup/         registra webhook, comandos y botón Mini App en Telegram
 internal/bot/         manejo de /start, /app y callbacks de botones
 internal/config/      carga y validación de variables de entorno
 internal/database/    apertura SQLite/Turso, migraciones embebidas
+internal/dotenv/      carga opcional de .env en local (sin pisar variables exportadas)
 internal/domain/      modelos, validaciones, generación de actividades y horas de silencio
-internal/httpapi/     rutas REST, CORS, auth, rate limit y webhook
+internal/httpapi/     rutas REST, CORS, auth, rate limit, webhook y /internal/tick
 internal/notify/      interfaz Channel + adaptador Telegram (base para WhatsApp u otros)
+internal/qstash/      verificación de la firma JWT de QStash para /internal/tick
 internal/scheduler/   reclamación y envío de avisos
 internal/service/     reglas de negocio y transacciones
 internal/store/       consultas SQL
@@ -47,9 +50,10 @@ Requisitos: Go 1.24+ (con descarga automática de toolchain) y, opcionalmente, u
 ```bash
 cp .env.example .env
 # Para desarrollo local el archivo ya trae DEV_AUTH=true y SQLite en ./data/recordapp.db
-set -a && source .env && set +a
 go run ./cmd/api
 ```
+
+El binario carga automáticamente `.env` si existe (funciona igual en bash, zsh y fish) y **no sobrescribe** variables que ya hayas exportado en la terminal. `cmd/botsetup` hace lo mismo.
 
 La API queda en `http://localhost:8080`. Comprueba con:
 
@@ -83,6 +87,9 @@ Para trabajar con el frontend en local, este usa por defecto el proxy de Vite (`
 | `TELEGRAM_WEBHOOK_URL` | Solo `botsetup` | URL pública HTTPS del webhook: `https://api.tudominio.com/webhooks/telegram`. |
 | `TELEGRAM_API_BASE_URL` | No | Solo pruebas; por defecto `https://api.telegram.org`. |
 | `WEBAPP_URL` | Recomendada | URL pública del frontend. Se usa en los botones «Abrir RecordApp». Para Mini App debe ser HTTPS. |
+| `PUBLIC_API_URL` | Con QStash | URL pública del backend sin barra final, p. ej. `https://recordapp-api.onrender.com`. Se valida contra el `sub` de la firma de QStash. En producción debe ser HTTPS. |
+| `QSTASH_CURRENT_SIGNING_KEY` | No | Clave actual de firma de QStash. Si está definida, se habilita `POST /internal/tick`. |
+| `QSTASH_NEXT_SIGNING_KEY` | No | Clave siguiente para rotar las claves de QStash sin cortar el tick. |
 | `CORS_ORIGINS` | Sí en producción | Orígenes del frontend separados por coma, p. ej. `https://app.tudominio.com`. |
 | `SESSION_TTL_HOURS` | No | Duración de sesión; por defecto `720` (30 días). |
 | `DEV_AUTH` | No | `true` habilita `/api/auth/dev`; solo desarrollo. |
@@ -143,6 +150,7 @@ Todas las rutas bajo `/api` (salvo `/api/config` y las de autenticación) requie
 | POST | `/api/occurrences/{id}/complete` | Marca como hecha (idempotente). |
 | POST | `/api/occurrences/{id}/skip` | Omite una actividad pendiente. |
 | POST | `/webhooks/telegram` | Webhook del bot; requiere el secreto de Telegram. |
+| POST | `/internal/tick` | Latido externo de QStash: verifica `Upstash-Signature`, ejecuta un ciclo del scheduler y devuelve `{"ok":true,"processed":N}`. Sin firma válida responde 401; sin configurar, 503. |
 
 Ejemplo de creación de recordatorio:
 
@@ -169,11 +177,73 @@ go vet ./...
 go test ./...
 ```
 
-Las pruebas cubren generación de actividades (incluido el ejemplo de 10 actividades y zonas horarias), horas de silencio, scheduler con SQLite real y canal falso (reavisos, límite, silencio, cancelación al completar, siguiente actividad que reemplaza reavisos anteriores, reintentos 429, bloqueo 403), clasificación de errores de Telegram, validación de Login Widget/Mini App y un flujo HTTP completo con webhook simulado.
+Las pruebas cubren generación de actividades (incluido el ejemplo de 10 actividades y zonas horarias), horas de silencio, scheduler con SQLite real y canal falso (reavisos, límite, silencio, cancelación al completar, siguiente actividad que reemplaza reavisos anteriores, reintentos 429, bloqueo 403), clasificación de errores de Telegram, validación de Login Widget/Mini App, carga de `.env`, validación de configuración de QStash, firma JWT de QStash (clave actual/siguiente, expiración, destino, cuerpo alterado) y el endpoint `/internal/tick` (200, 401, 500 y 503), además de un flujo HTTP completo con webhook simulado.
 
-## Despliegue
+## Render Free + QStash (latido externo)
 
-El backend debe ejecutarse como proceso siempre activo (no serverless) por el webhook y el scheduler.
+Render Free duerme un Web Service tras 15 minutos sin tráfico entrante y lo despierta en ~1 minuto. Para un backend de recordatorios eso es un problema, así que se usa **QStash** como reloj externo:
+
+```text
+QStash (cron */5 * * * *) ──POST firmado──► /internal/tick
+                                              │
+                                              ├─► scheduler.RunOnce()  (procesa avisos vencidos)
+                                              └─► Render recibe tráfico cada 5 min → no se duerme
+
+Scheduler interno (cada 20 s) sigue activo mientras la instancia está despierta
+```
+
+- Cada tick es una petición HTTP entrante, así que Render no alcanza los 15 minutos de inactividad.
+- `/internal/tick` valida la cabecera `Upstash-Signature` (JWT HS256 con `iss=Upstash`, `sub` igual a `PUBLIC_API_URL + "/internal/tick"`, vigencia `exp`/`nbf` y hash SHA-256 del cuerpo) usando `QSTASH_CURRENT_SIGNING_KEY` o `QSTASH_NEXT_SIGNING_KEY`, y luego ejecuta `scheduler.RunOnce()`. Los leases de la base evitan envíos duplicados si el scheduler interno y el tick coinciden.
+- Si Render estaba dormido, el tick lo despierta; el arranque en frío puede tardar ~1 minuto, por lo que el schedule usa timeout de 60 s y 2 reintentos. Al arrancar, el scheduler interno también ejecuta un ciclo inmediatamente y luego cada 20 s.
+- Si QStash dejara de enviar ticks, Render se dormiría a los 15 minutos; los avisos no se pierden: se procesan cuando la instancia despierte por una visita a la app o por el siguiente tick.
+- **Consumo:** `*/5 * * * *` son ~288 entregas/día de las 1.000 gratuitas de QStash (cada reintento cuenta). Un JWT de QStash caduca a los 5 minutos.
+- **Cupo de Render:** la instancia permanece despierta 24/7, ~744 h de las 750 gratuitas en un mes de 31 días. Debe ser el único servicio free del workspace; si se agota el cupo, Render suspende los servicios free hasta el mes siguiente.
+- El backend **no necesita** `QSTASH_TOKEN`: ese token solo se usa para crear el schedule. En Render solo se guardan las claves de firma.
+
+### Pasos de despliegue
+
+1. Crea el Web Service en Render desde el repositorio `recordapp-api` (runtime **Docker**, plan Free, health check `/healthz`).
+2. Configura estas variables en Render:
+   - `APP_ENV=production`
+   - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`
+   - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`
+   - `WEBAPP_URL=https://<tu-frontend>`, `CORS_ORIGINS=https://<tu-frontend>`
+   - `PUBLIC_API_URL=https://<tu-servicio>.onrender.com`
+   - `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` (QStash → Signing Keys en la consola de Upstash)
+   - Deja `SCHEDULER_ENABLED` sin definir (se activa con el token del bot) y no definas `DEV_AUTH`.
+3. Despliega y comprueba `https://<tu-servicio>.onrender.com/healthz`.
+4. Registra el webhook de Telegram (desde tu máquina, exportando las variables o creando un `.env` temporal; las variables exportadas tienen prioridad sobre `.env`):
+
+   ```bash
+   TELEGRAM_WEBHOOK_URL=https://<tu-servicio>.onrender.com/webhooks/telegram go run ./cmd/botsetup
+   ```
+
+   Las variables `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` y `WEBAPP_URL` deben estar disponibles para ese comando.
+5. Crea el schedule en la consola de Upstash (QStash → Schedules → Create) o con la API:
+
+   ```bash
+   curl -X POST "https://qstash.upstash.io/v2/schedules/https://<tu-servicio>.onrender.com/internal/tick" \
+     -H "Authorization: Bearer $QSTASH_TOKEN" \
+     -H "Upstash-Cron: */5 * * * *" \
+     -H "Upstash-Retries: 2" \
+     -H "Upstash-Timeout: 60s" \
+     -H "Content-Type: application/json" \
+     -d '{}'
+   ```
+
+   El destino debe coincidir **exactamente** con `PUBLIC_API_URL + "/internal/tick"` (sin barra final adicional). Upstash puede tardar hasta 60 segundos en activar el schedule.
+6. Verifica en los logs de Render que aparece `tick externo de QStash habilitado` y peticiones `POST /internal/tick` con estado `200`; en QStash, el schedule debe mostrar entregas correctas (`{"ok":true,"processed":N}`).
+   - `401`: la URL de destino no coincide con `PUBLIC_API_URL + "/internal/tick"` o las claves de firma no son las del proyecto de QStash.
+   - `503`: faltan claves de QStash, `PUBLIC_API_URL` o el token del bot.
+   - `500`: falló el scheduler; QStash reintenta según el schedule.
+7. Para rotar las claves de firma, copia la clave actual y la siguiente desde Upstash a `QSTASH_CURRENT_SIGNING_KEY` y `QSTASH_NEXT_SIGNING_KEY` en Render. El verificador acepta ambas.
+8. Para pausar los avisos, pausa o elimina el schedule en Upstash: Render se dormirá a los 15 minutos y los avisos se procesarán cuando despierte.
+
+> **Importante:** no uses QStash para programar cada aviso individualmente. El plan gratuito limita el retraso a 7 días por mensaje, cada entrega o reintento consume cuota y habría que gestionar cancelaciones al editar recordatorios. El tick cada 5 minutos es más simple y suficiente.
+
+### Docker / host siempre activo
+
+En un host que no duerme (Fly.io, Railway, VPS, Render Starter) el scheduler interno basta y no necesitas QStash ni las variables `PUBLIC_API_URL`/`QSTASH_*`.
 
 ```bash
 docker build -t recordapp-api .
@@ -190,6 +260,7 @@ docker run --rm -p 8080:8080 --env-file .env recordapp-api
 
 - Sesiones y tokens de vinculación se generan con 256/192 bits de aleatoriedad y se guardan como hash SHA-256; los de vinculación son de un solo uso y caducan a los 10 minutos.
 - El webhook compara el secreto en tiempo constante; sin él responde 401/503.
+- `/internal/tick` exige una firma `Upstash-Signature` válida (HMAC SHA-256 con clave actual o siguiente, emisor, destino, vigencia y hash del cuerpo). Sin firma válida responde 401 y no ejecuta el scheduler; la firma no se registra en los logs.
 - Todas las consultas de negocio filtran por `user_id`; los callbacks de Telegram comprueban la propiedad de la actividad.
 - CORS con lista explícita de orígenes, cabeceras de seguridad, límite de tamaño de cuerpo y rate limit en endpoints de autenticación.
 - No se registran cuerpos, tokens ni query strings en los logs.
